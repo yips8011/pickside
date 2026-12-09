@@ -9,6 +9,20 @@
 # packages, and plugins designed to encourage good coding practices.
 include: package:flutter_lints/flutter.yaml
 
+# NOTE: main.dart is the real compilation entry.  The following files are
+# leftover `part of 'main.dart'` copies that are NOT referenced by any `part`
+# directive, so they never take part in the build.  They contain duplicated
+# top-level definitions and mojibake text; analysing them produces thousands
+# of false errors.  Exclude them so `flutter analyze` reflects real code.
+analyzer:
+  exclude:
+    - lib/models.dart
+    - lib/navigation.dart
+    - lib/screens.dart
+    - lib/services.dart
+    - lib/state.dart
+    - lib/widgets.dart
+
 linter:
   # The lint rules applied to this project can be customized in the
   # section below to disable rules from the `package:flutter_lints/flutter.yaml`

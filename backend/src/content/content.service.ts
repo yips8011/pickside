@@ -27,11 +27,19 @@ export class ContentService {
   }
 
   async update(platform = 'android', currentBuild = 1) {
+    // 平台名做白名单化，避免任意字符串被写入配置表。
+    const safePlatform = /^[a-z][a-z0-9_-]{1,31}$/.test(platform)
+      ? platform
+      : 'android';
+    const build =
+      Number.isFinite(currentBuild) && currentBuild > 0
+        ? Math.floor(currentBuild)
+        : 1;
     const config = await this.prisma.appUpdateConfig.upsert({
-      where: { platform },
+      where: { platform: safePlatform },
       update: {},
       create: {
-        platform,
+        platform: safePlatform,
         latestVersion: '1.0.0',
         latestBuild: 1,
         minBuild: 1,
@@ -42,15 +50,30 @@ export class ContentService {
         updateUrl: '',
       },
     });
-    const hasUpdate = config.enabled && config.latestBuild > currentBuild;
+    const hasUpdate = config.enabled && config.latestBuild > build;
+    const canUpdate = this.isHttpUrl(config.updateUrl);
+    // 服务端兜底：即使库里存在 forceUpdate + 空/非法 updateUrl 的历史脏数据，
+    // 也绝不向客户端下发强制更新，避免用户被永久锁死。
     const forceUpdate =
-      hasUpdate && (config.forceUpdate || config.minBuild > currentBuild);
+      hasUpdate &&
+      (config.forceUpdate || config.minBuild > build) &&
+      canUpdate;
     return {
       ...config,
-      currentBuild,
+      currentBuild: build,
       hasUpdate,
       forceUpdate,
+      canUpdate,
     };
+  }
+
+  private isHttpUrl(value: string) {
+    try {
+      const url = new URL(value);
+      return url.protocol === 'http:' || url.protocol === 'https:';
+    } catch {
+      return false;
+    }
   }
 
   feedback(userId: number, dto: SubmitFeedbackDto) {

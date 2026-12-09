@@ -154,7 +154,9 @@ flutter run --dart-define=API_BASE_URL=https://api.example.com
 flutter build apk --release --dart-define=API_BASE_URL=https://api.example.com
 ```
 
-> `API_BASE_URL` 未指定时默认 `http://10.0.2.2:3000`。
+> `API_BASE_URL` 未指定时默认 `https://3000-agre53rsiolqpyccgpldpfls7q.instabox.tech`（生产后台地址，已编译进本次交付的 APK）。
+> 本地开发可显式传 `--dart-define=API_BASE_URL=http://10.0.2.2:3000` 覆盖；地址是**编译期注入**的，后端域名或 http→https 变更后必须重新打包。
+> 项目提供 `scripts/build_android_release.ps1` / `build_android_debug.ps1`，统一注入 `API_BASE_URL` / `APP_VERSION_NAME` / `APP_BUILD_NUMBER` / `APP_PLATFORM`；发版时改脚本顶部版本变量，并同步 `pubspec.yaml` 的 `version: 1.0.0+4023`，产物自动复制到 `outputs/zhandui-release.apk`。
 > 构建前请把 `mobile_app/lib/main.dart` 中的 `example.com` 占位（官网/邮箱/分享链接）替换为你自己的域名。
 
 ---
@@ -223,6 +225,24 @@ node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"
 |---|---|---|
 | **Vercel**（Serverless + Vercel Postgres/Neon + Blob） | 免运维、免费额度起步 | [docs/DEPLOYMENT.md#vercel](docs/DEPLOYMENT.md) |
 | **Docker / VPS** | 国内用户、可控成本、长期稳定 | [docs/DEPLOYMENT.md#docker--vps](docs/DEPLOYMENT.md) |
+| **升级 VPS 上已部署的后端** | 已有生产库、原地升级不丢数据 | [docs/VPS_BACKEND_UPGRADE.md](docs/VPS_BACKEND_UPGRADE.md) |
+| **VPS 数据库增量 / baseline / 回滚** | schema 与 migrations 不一致 | [docs/VPS_INCREMENTAL_DEPLOY.md](docs/VPS_INCREMENTAL_DEPLOY.md) |
+
+> **生产库重要提示**：`schema.prisma` 有 24 个 model，但 `prisma/migrations` 只建了 19 张表，
+> 缺 5 张表、8 个列、10 个索引、5 个外键。已经部署过旧版本的 VPS 数据库请先执行
+> `backend/prisma/vps_incremental_migration.sql`（幂等、单事务、只加不删、可重复执行）。
+> **禁止对生产库执行 `prisma db push` / `prisma migrate dev`**，前者可能 DROP COLUMN 造成数据丢失；
+> `prisma migrate deploy` 也补不出这些表。完整步骤见上面两份文档。
+
+### 本次修复摘要
+
+- 前端：401 自动 refresh 续期、强制更新死锁修复（`parseUpdateUrl` + 服务端 `canUpdate` 兜底）、
+  10 分钟节流与并发去重的更新检查、设置页「检查更新」、广告/公告/更新配置真正落库、
+  版本号改为编译期常量、线上 HTTPS 地址、禁用明文流量、新品牌图标 + adaptive icon。
+- 后端：`ContentService.update()` 平台/构建号防御与强制更新兜底、`UpsertUpdateConfigDto` 强校验、
+  `saveUpdateConfig()` 拒绝无效强制更新、清理不可达代码、重复投票返回 409、e2e 断言对齐全局配置。
+- 最新版的 `uploads.controller.ts` 已自带 Blob/本地磁盘双实现与文件头校验，本次未改动。
+- 静态分析排除 6 个不参与编译的 `part of 'main.dart'` 孤儿副本，`flutter analyze` 现为 0 issues。
 
 ---
 

@@ -52,17 +52,18 @@ node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"
 
 ### 1.4 图片存储
 
-上传模块有两套实现，按部署方式选择：
+上传模块按 `BLOB_READ_WRITE_TOKEN` **自动切换**，不需要手工替换代码：
 
 | 部署形态 | 使用的实现 | 需要配置 |
 |---|---|---|
-| 传统服务器 / Docker（`src/uploads/uploads.controller.ts` 默认版本，磁盘存储） | 写入 `backend/uploads/images/` | 无需额外变量 |
-| Vercel Serverless | 本仓库默认已改为 **Vercel Blob** | `BLOB_READ_WRITE_TOKEN`（Vercel 控制台连接 Blob 后自动注入） |
+| 传统服务器 / Docker / VPS | 本地磁盘：写入 `backend/uploads/images/`，`GET /uploads/images/:file` 从该目录读取 | **保持 `BLOB_READ_WRITE_TOKEN` 未设置** |
+| Vercel Serverless | Vercel Blob | `BLOB_READ_WRITE_TOKEN`（Vercel 控制台连接 Blob 后自动注入） |
 
 限制：单文件 ≤ 5 MB，仅 `jpg/png/gif/webp`（按文件头魔数校验）。
+另外已有文件名清洗：文件名中出现 `[^A-Za-z0-9._-]` 之外的字符会被直接拒绝，杜绝路径穿越。
 对外访问路径固定为 `/uploads/images/:file`，移动端据此拼接 URL，切换存储实现不影响客户端。
 
-> 需要换回磁盘存储：把 `uploads.controller.ts` 中的 Blob 相关代码替换为 `multer.diskStorage` + `res.sendFile` 即可（Git 历史中保留了原实现）。
+> VPS 升级时务必保持 `BLOB_READ_WRITE_TOKEN` 未设置，否则原先写入本地磁盘的图片会读不到；同时记得备份 `backend/uploads/images/`。
 
 ### 1.5 演示数据
 

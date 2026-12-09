@@ -444,32 +444,6 @@ export class AdminService {
     return this.prisma.announcement.findMany({
       orderBy: { updatedAt: 'desc' },
     });
-
-    await this.prisma.announcement.upsert({
-      where: { key: 'startup' },
-      update: {},
-      create: {
-        key: 'startup',
-        title: '欢迎来到站队',
-        body: '这里可以匿名表达，也可以把热门观点分享给朋友。',
-        enabled: true,
-        showEveryLaunch: false,
-      },
-    });
-    await this.prisma.announcement.upsert({
-      where: { key: 'marquee' },
-      update: {},
-      create: {
-        key: 'marquee',
-        title: '社区公告',
-        body: '文明讨论，恶意刷票和攻击内容会被处理。',
-        enabled: true,
-        showEveryLaunch: true,
-      },
-    });
-    return this.prisma.announcement.findMany({
-      orderBy: { updatedAt: 'desc' },
-    });
   }
 
   upsertAnnouncement(dto: UpsertAnnouncementDto) {
@@ -500,11 +474,33 @@ export class AdminService {
 
   saveUpdateConfig(dto: UpsertUpdateConfigDto) {
     const platform = dto.platform?.trim() || 'android';
+    const updateUrl = dto.updateUrl?.trim() ?? '';
+    if (dto.latestBuild < 1 || dto.minBuild < 1) {
+      throw new BadRequestException('Build numbers must be positive');
+    }
+    if (dto.minBuild > dto.latestBuild) {
+      throw new BadRequestException('minBuild cannot exceed latestBuild');
+    }
+    // 强制更新必须有可用下载地址，否则客户端会被锁死在弹窗里。
+    if (dto.forceUpdate && !this.isHttpUrl(updateUrl)) {
+      throw new BadRequestException(
+        'A valid http(s) updateUrl is required when forceUpdate is enabled',
+      );
+    }
     return this.prisma.appUpdateConfig.upsert({
       where: { platform },
-      update: { ...dto, platform },
-      create: { ...dto, platform },
+      update: { ...dto, platform, updateUrl },
+      create: { ...dto, platform, updateUrl },
     });
+  }
+
+  private isHttpUrl(value: string) {
+    try {
+      const url = new URL(value);
+      return url.protocol === 'http:' || url.protocol === 'https:';
+    } catch {
+      return false;
+    }
   }
 
   feedback() {

@@ -125,11 +125,13 @@ certbot --nginx -d api.example.com
 
 ### 4. 图片存储（VPS 形态）
 
-本仓库 `uploads.controller.ts` 默认是 Vercel Blob 实现。VPS 部署请改用磁盘实现：
+`uploads.controller.ts` 已是**自动双实现**，无需改代码：
 
-- `multer.diskStorage` 写入 `backend/uploads/images/`
-- `GET /uploads/images/:file` 用 `res.sendFile` 返回
-- 记得把 `backend/uploads` 纳入备份，并在 Nginx 里放行 `/uploads/`
+- 配置了 `BLOB_READ_WRITE_TOKEN` → 图片存 Vercel Blob（Serverless 形态）
+- **未配置** → 走本地磁盘：`memoryStorage` + 文件头魔数校验，写入 `backend/uploads/images/`，`GET /uploads/images/:file` 从该目录读取
+
+VPS 部署请保持 `BLOB_READ_WRITE_TOKEN` **未设置**，并把 `backend/uploads` 纳入备份、在 Nginx 里放行 `/uploads/`。
+已内置文件名清洗（非法字符直接拒绝）、5 MB 大小限制与 jpg/png/gif/webp 白名单。
 
 ### 5. 备份
 

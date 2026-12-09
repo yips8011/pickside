@@ -6,6 +6,9 @@ import {
   IsOptional,
   IsPositive,
   IsString,
+  Matches,
+  MaxLength,
+  Min,
 } from 'class-validator';
 
 export class UpdateReportDto {
@@ -148,15 +151,19 @@ export class UpsertAnnouncementDto {
 export class UpsertUpdateConfigDto {
   @IsOptional()
   @IsString()
+  @Matches(/^[a-z][a-z0-9_-]{1,31}$/)
   platform?: string;
 
   @IsString()
+  @Matches(/^\d+\.\d+\.\d+$/)
   latestVersion: string;
 
   @IsInt()
+  @Min(1)
   latestBuild: number;
 
   @IsInt()
+  @Min(1)
   minBuild: number;
 
   @IsBoolean()
@@ -166,11 +173,16 @@ export class UpsertUpdateConfigDto {
   enabled: boolean;
 
   @IsString()
+  @MaxLength(120)
   title: string;
 
   @IsString()
+  @MaxLength(2000)
   releaseNotes: string;
 
+  // 允许空串（未配置下载地址），但强制更新时必须是合法 http(s) URL，
+  // 该条件由 AdminService.saveUpdateConfig 做服务端校验。
   @IsString()
+  @MaxLength(2048)
   updateUrl: string;
 }

@@ -21,10 +21,20 @@ const screenshotChannel = MethodChannel('anonymous_polls/screenshot');
 bool screenshotShareHintEnabled = true;
 const apiBaseUrl = String.fromEnvironment(
   'API_BASE_URL',
-  defaultValue: 'http://10.0.2.2:3000',
+  defaultValue: 'https://3000-agre53rsiolqpyccgpldpfls7q.instabox.tech',
 );
-const appVersionName = '1.0.0';
-const appBuildNumber = 4023;
+const appVersionName = String.fromEnvironment(
+  'APP_VERSION_NAME',
+  defaultValue: '1.0.0',
+);
+const appBuildNumber = int.fromEnvironment(
+  'APP_BUILD_NUMBER',
+  defaultValue: 4023,
+);
+const appPlatform = String.fromEnvironment(
+  'APP_PLATFORM',
+  defaultValue: 'android',
+);
 
 const lockedInteractionMessage = '该内容已禁止互动';
 
@@ -746,6 +756,31 @@ class ApiClient {
           }
           handler.next(options);
         },
+        onError: (error, handler) async {
+          final request = error.requestOptions;
+          final skipRefresh =
+              request.extra['skipAuthRefresh'] == true ||
+              request.path.startsWith('/auth/');
+          if (error.response?.statusCode != 401 ||
+              skipRefresh ||
+              refreshToken == null ||
+              refreshToken!.isEmpty) {
+            handler.next(error);
+            return;
+          }
+          try {
+            await _refreshTokens();
+            request
+              ..headers['Authorization'] = 'Bearer $accessToken'
+              ..extra['skipAuthRefresh'] = true;
+            final response = await dio.fetch<dynamic>(request);
+            handler.resolve(response);
+          } catch (_) {
+            await clearTokens();
+            onSessionExpired?.call();
+            handler.next(error);
+          }
+        },
       ),
     );
   }
@@ -754,6 +789,41 @@ class ApiClient {
   final storage = const FlutterSecureStorage();
   String? accessToken;
   String? refreshToken;
+  void Function()? onSessionExpired;
+  Future<void>? _refreshing;
+
+  Future<void> _refreshTokens() {
+    final pending = _refreshing;
+    if (pending != null) return pending;
+    final future = _doRefreshTokens();
+    _refreshing = future;
+    return future.whenComplete(() => _refreshing = null);
+  }
+
+  Future<void> _doRefreshTokens() async {
+    final token = refreshToken;
+    if (token == null || token.isEmpty) {
+      throw StateError('No refresh token');
+    }
+    final refreshDio = Dio(
+      BaseOptions(
+        baseUrl: apiBaseUrl,
+        connectTimeout: const Duration(seconds: 8),
+        receiveTimeout: const Duration(seconds: 8),
+      ),
+    );
+    final response = await refreshDio.post<Map<String, dynamic>>(
+      '/auth/refresh',
+      data: {'refreshToken': token},
+    );
+    final data = response.data?['data'] as Map<String, dynamic>?;
+    final access = data?['accessToken'] as String?;
+    final refresh = data?['refreshToken'] as String?;
+    if (access == null || refresh == null) {
+      throw StateError('Invalid refresh response');
+    }
+    await saveTokens(access, refresh);
+  }
 
   Future<void> saveTokens(String access, String refresh) async {
     accessToken = access;
@@ -836,11 +906,23 @@ class AppState extends ChangeNotifier {
   bool startupAnnouncementShown = false;
 
   AppState() {
+    api.onSessionExpired = _handleSessionExpired;
     _bootstrap();
+  }
+
+  void _handleSessionExpired() {
+    // Token 已由 ApiClient 拦截器统一清理，这里只复位登录态。
+    // 放到 microtask，避免在 widget build 期间同步触发 notifyListeners。
+    Future.microtask(() {
+      if (!isLoggedIn) return;
+      isLoggedIn = false;
+      notifyListeners();
+    });
   }
 
   Future<void> _bootstrap() async {
     await _loadStartupAnnouncementSeenState();
+    await syncContent();
     await api.storage.delete(key: 'permissionTitles');
     await api.storage.delete(key: 'pollInteractionOverrides');
     final access = await api.storage.read(key: 'accessToken');
@@ -933,14 +1015,130 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<Map<String, dynamic>?> checkForUpdate() async {
-    final response = await api.dio.get<Map<String, dynamic>>(
-      '/content/update',
-      queryParameters: {'platform': 'android', 'build': appBuildNumber},
+  /// 公开内容接口，无需登录；失败时保留本地兜底数据，不影响启动。
+  Future<void> syncContent() async {
+    await Future.wait<void>([syncAds(), syncAnnouncements()]);
+  }
+
+  Future<void> syncAds() async {
+    try {
+      final response = await api.dio.get<Map<String, dynamic>>(
+        '/content/ads',
+        options: Options(receiveTimeout: const Duration(seconds: 4)),
+      );
+      final items = response.data?['data'] as List<dynamic>? ?? const [];
+      final remote = <HomeAd>[];
+      for (final raw in items) {
+        if (raw is! Map) continue;
+        final item = Map<String, dynamic>.from(raw);
+        remote.add(
+          HomeAd(
+            item['title']?.toString() ?? '',
+            item['body']?.toString() ?? '',
+            item['imageUrl']?.toString() ?? '',
+            item['enabled'] == true,
+            key: item['key']?.toString() ?? '',
+          ),
+        );
+      }
+      // 后台返回空列表时不覆盖兜底广告，避免首屏空白。
+      if (remote.isNotEmpty) {
+        ads
+          ..clear()
+          ..addAll(remote);
+        notifyListeners();
+      }
+    } catch (_) {
+      // 保留本地默认广告。
+    }
+  }
+
+  Future<void> syncAnnouncements() async {
+    try {
+      final response = await api.dio.get<Map<String, dynamic>>(
+        '/content/announcements',
+        options: Options(receiveTimeout: const Duration(seconds: 4)),
+      );
+      final items = response.data?['data'] as List<dynamic>? ?? const [];
+      var changed = false;
+      for (final raw in items) {
+        if (raw is! Map) continue;
+        final item = Map<String, dynamic>.from(raw);
+        final key = item['key']?.toString();
+        final AppAnnouncement? target = key == 'startup'
+            ? startupAnnouncement
+            : key == 'marquee'
+                ? marqueeAnnouncement
+                : null;
+        if (target == null) continue;
+        target.title = item['title']?.toString() ?? target.title;
+        target.body = item['body']?.toString() ?? target.body;
+        target.enabled = item['enabled'] == true;
+        target.showEveryLaunch = item['showEveryLaunch'] == true;
+        changed = true;
+      }
+      if (changed) notifyListeners();
+    } catch (_) {
+      // 保留本地默认公告。
+    }
+  }
+
+  Future<void> saveAnnouncement({
+    required String key,
+    required String title,
+    required String body,
+    required bool enabled,
+    required bool showEveryLaunch,
+  }) async {
+    if (!hasPermission(AppPermission.announcementManage)) return;
+    await api.dio.post(
+      '/admin/announcements',
+      data: {
+        'key': key,
+        'title': title,
+        'body': body,
+        'enabled': enabled,
+        'showEveryLaunch': showEveryLaunch,
+      },
     );
-    final data = response.data?['data'] as Map<String, dynamic>?;
-    if (data == null || data['hasUpdate'] != true) return null;
-    return data;
+  }
+
+  static const updateCheckInterval = Duration(minutes: 10);
+  DateTime? _lastUpdateCheckAt;
+  Future<Map<String, dynamic>?>? _pendingUpdateCheck;
+
+  /// [force] 用于「手动检查更新」「后台保存配置后立即校验」，绕过节流。
+  Future<Map<String, dynamic>?> checkForUpdate({bool force = false}) async {
+    final now = DateTime.now();
+    final pending = _pendingUpdateCheck;
+    if (!force && pending != null) return pending;
+    if (!force &&
+        _lastUpdateCheckAt != null &&
+        now.difference(_lastUpdateCheckAt!) < updateCheckInterval) {
+      return null;
+    }
+    final future = _doCheckForUpdate();
+    _pendingUpdateCheck = future;
+    return future.whenComplete(() {
+      if (identical(_pendingUpdateCheck, future)) _pendingUpdateCheck = null;
+    });
+  }
+
+  Future<Map<String, dynamic>?> _doCheckForUpdate() async {
+    try {
+      final response = await api.dio.get<Map<String, dynamic>>(
+        '/content/update',
+        queryParameters: {'platform': appPlatform, 'build': appBuildNumber},
+      );
+      final data = response.data?['data'] as Map<String, dynamic>?;
+      _lastUpdateCheckAt = DateTime.now();
+      if (data == null || data['hasUpdate'] != true) return null;
+      return data;
+    } catch (_) {
+      // 失败不写入节流时间戳，下次进入可以立即重试。
+      _lastUpdateCheckAt = null;
+      rethrow;
+    }
   }
 
   Future<void> submitFeedback({
@@ -961,7 +1159,7 @@ class AppState extends ChangeNotifier {
               'user=${currentUser.uid}; build=$appBuildNumber; version=$appVersionName',
         'appVersion': appVersionName,
         'buildNumber': appBuildNumber,
-        'platform': 'android',
+        'platform': appPlatform,
       },
     );
   }
@@ -1834,6 +2032,9 @@ class AppState extends ChangeNotifier {
     required String title,
     required String body,
     required bool enabled,
+    String imageUrl = '',
+    int sortOrder = 1,
+    bool showNotice = true,
   }) async {
     await api.dio.post(
       '/admin/ads',
@@ -1842,14 +2043,37 @@ class AppState extends ChangeNotifier {
         'title': title,
         'body': body,
         'enabled': enabled,
-        'sortOrder': 1,
+        'imageUrl': imageUrl,
+        'sortOrder': sortOrder,
       },
     );
-    notifications.insert(
-      0,
-      AppNotification('广告已保存', '$title 已更新到广告位', DateTime.now()),
-    );
+    if (showNotice) {
+      notifications.insert(
+        0,
+        AppNotification('广告已保存', '$title 已更新到广告位', DateTime.now()),
+      );
+    }
     notifyListeners();
+  }
+
+  /// 广告开关：先乐观更新本地，再落库；后台不可用时保留本地状态，
+  /// 下次启动 syncContent 会以服务端为准。
+  Future<void> setAdEnabled(HomeAd ad, bool enabled) async {
+    if (!hasPermission(AppPermission.adManage)) return;
+    ad.enabled = enabled;
+    notifyListeners();
+    try {
+      await saveAd(
+        key: ad.key.isNotEmpty
+            ? ad.key
+            : 'home_custom_${DateTime.now().millisecondsSinceEpoch}',
+        title: ad.title,
+        body: ad.body,
+        enabled: enabled,
+        imageUrl: ad.imageUrl,
+        showNotice: false,
+      );
+    } catch (_) {}
   }
 
   PermissionTitle? titleForUser(DemoUser user) {
@@ -2817,11 +3041,18 @@ class PermissionTitle {
 }
 
 class HomeAd {
-  HomeAd(this.title, this.body, this.imageUrl, this.enabled);
+  HomeAd(
+    this.title,
+    this.body,
+    this.imageUrl,
+    this.enabled, {
+    this.key = '',
+  });
   String title;
   String body;
   String imageUrl;
   bool enabled;
+  String key;
 }
 
 class AppAnnouncement {
@@ -7586,7 +7817,6 @@ class ProfileScreen extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final state = ref.watch(appStateProvider);
     final stats = state.profileStats;
-    final title = state.titleForUser(state.currentUser);
     final dark = isDarkUi(context);
     String compactCount(int value) =>
         value >= 10000 ? '${(value / 10000).toStringAsFixed(1)}万' : '$value';
@@ -8214,69 +8444,131 @@ class _ProfileActionTile extends StatelessWidget {
   }
 }
 
+Uri? parseUpdateUrl(String raw) {
+  final value = raw.trim();
+  if (value.isEmpty) return null;
+  final uri = Uri.tryParse(value);
+  if (uri == null || !uri.hasScheme || uri.host.isEmpty) return null;
+  if (uri.scheme != 'http' && uri.scheme != 'https') return null;
+  return uri;
+}
+
 Future<void> showUpdateDialog(
   BuildContext context,
   Map<String, dynamic> update,
 ) async {
-  final force = update['forceUpdate'] == true;
+  final requestedForce = update['forceUpdate'] == true;
+  final uri = parseUpdateUrl(update['updateUrl']?.toString() ?? '');
+  final canUpdate = uri != null;
+  // 只有「服务端要求强制」且「确实有可用下载地址」才真正强制。
+  // 否则降级为可关闭弹窗，避免 updateUrl 为空/非法时把用户永久锁死。
+  var force = requestedForce && canUpdate;
   final title = update['title']?.toString().trim().isNotEmpty == true
       ? update['title'].toString()
-      : '\u53D1\u73B0\u65B0\u7248\u672C';
+      : '发现新版本';
   final notes = update['releaseNotes']?.toString() ?? '';
-  final url = update['updateUrl']?.toString() ?? '';
   await showDialog<void>(
     context: context,
     barrierDismissible: !force,
-    builder: (dialogContext) => PopScope(
-      canPop: !force,
-      child: AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-        title: Row(
-          children: [
-            Container(
-              width: 36,
-              height: 36,
-              decoration: BoxDecoration(
-                color: const Color(0xFF2563EB).withValues(alpha: 0.1),
-                shape: BoxShape.circle,
+    builder: (dialogContext) => StatefulBuilder(
+      builder: (sheetContext, setDialogState) => PopScope(
+        canPop: !force,
+        child: AlertDialog(
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(18),
+          ),
+          title: Row(
+            children: [
+              Container(
+                width: 36,
+                height: 36,
+                decoration: BoxDecoration(
+                  color: const Color(0xFF2563EB).withValues(alpha: 0.1),
+                  shape: BoxShape.circle,
+                ),
+                child: const Icon(
+                  Icons.system_update_rounded,
+                  color: Color(0xFF2563EB),
+                ),
               ),
-              child: const Icon(
-                Icons.system_update_rounded,
-                color: Color(0xFF2563EB),
+              const SizedBox(width: 10),
+              Expanded(child: Text(title)),
+            ],
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(notes.isEmpty ? '新版本已准备好，建议尽快更新体验。' : notes),
+              if (!canUpdate) ...[
+                const SizedBox(height: 12),
+                Text(
+                  requestedForce
+                      ? '暂无可用下载地址，请稍后重试或前往官方渠道更新。'
+                      : '当前未配置下载地址，请稍后重试。',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: Theme.of(sheetContext).colorScheme.error,
+                  ),
+                ),
+              ],
+            ],
+          ),
+          actions: [
+            if (!force)
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: const Text('稍后再说'),
+              ),
+            FilledButton(
+              onPressed: () async {
+                if (canUpdate) {
+                  try {
+                    final launched = await launchUrl(
+                      uri,
+                      mode: LaunchMode.externalApplication,
+                    );
+                    if (!launched) {
+                      // 打不开下载地址时强制降级，绝不把用户锁在弹窗里。
+                      setDialogState(() => force = false);
+                      if (sheetContext.mounted) {
+                        showAppToast(
+                          sheetContext,
+                          title: '无法打开更新链接',
+                          message: '请复制链接到浏览器打开',
+                          icon: Icons.error_outline_rounded,
+                          color: const Color(0xFFDC2626),
+                        );
+                      }
+                    }
+                  } catch (_) {
+                    setDialogState(() => force = false);
+                    if (sheetContext.mounted) {
+                      showAppToast(
+                        sheetContext,
+                        title: '无法打开更新链接',
+                        message: '请检查下载地址是否有效',
+                        icon: Icons.error_outline_rounded,
+                        color: const Color(0xFFDC2626),
+                      );
+                    }
+                  }
+                }
+                // 非强制（含强制但链接不可用的降级情况）始终允许关闭。
+                if (!force && dialogContext.mounted) {
+                  Navigator.pop(dialogContext);
+                }
+              },
+              child: Text(
+                force
+                    ? '立即更新'
+                    : canUpdate
+                        ? '去更新'
+                        : '知道了',
               ),
             ),
-            const SizedBox(width: 10),
-            Expanded(child: Text(title)),
           ],
         ),
-        content: Text(
-          notes.isEmpty
-              ? '\u65B0\u7248\u672C\u5DF2\u51C6\u5907\u597D\uFF0C\u5EFA\u8BAE\u5C3D\u5FEB\u66F4\u65B0\u4F53\u9A8C\u3002'
-              : notes,
-        ),
-        actions: [
-          if (!force)
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext),
-              child: const Text('\u7A0D\u540E\u518D\u8BF4'),
-            ),
-          FilledButton(
-            onPressed: () async {
-              if (url.isNotEmpty) {
-                await launchUrl(
-                  Uri.parse(url),
-                  mode: LaunchMode.externalApplication,
-                );
-              }
-              if (!force && dialogContext.mounted) {
-                Navigator.pop(dialogContext);
-              }
-            },
-            child: Text(
-              force ? '\u7ACB\u5373\u66F4\u65B0' : '\u53BB\u66F4\u65B0',
-            ),
-          ),
-        ],
       ),
     ),
   );
@@ -8288,7 +8580,6 @@ class SettingsScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final state = ref.watch(appStateProvider);
-    final dark = isDarkUi(context);
     return Scaffold(
       backgroundColor: appPageBackground(context),
       appBar: AppBar(
@@ -8394,6 +8685,19 @@ class SettingsScreen extends ConsumerWidget {
             ),
           ),
           const SizedBox(height: 14),
+          // 版本更新
+          _SectionHeader(text: '版本更新'),
+          const SizedBox(height: 8),
+          _ProfilePanel(
+            child: SettingsTile(
+              icon: Icons.system_update_rounded,
+              title: '检查更新',
+              subtitle: '当前版本 $appVersionName（build $appBuildNumber）',
+              onTap: () => checkUpdateManually(context, ref),
+              showDivider: false,
+            ),
+          ),
+          const SizedBox(height: 14),
           // 法律与协议
           _SectionHeader(text: '法律与协议'),
           const SizedBox(height: 8),
@@ -8410,7 +8714,7 @@ class SettingsScreen extends ConsumerWidget {
                   icon: Icons.privacy_tip_outlined,
                   title: '隐私政策',
                   subtitle: '了解我们如何保护你的数据',
-                  onTap: () => showSimpleSheet(context, '隐私政策', aboutText),
+                  onTap: () => showSimpleSheet(context, '隐私政策', aboutText()),
                 ),
                 SettingsTile(
                   icon: Icons.info_outline_rounded,
@@ -8461,14 +8765,46 @@ class _SectionHeader extends StatelessWidget {
   }
 }
 
-const aboutText = '''
+/// 设置页手动检查更新：强制绕过节流，并给出明确的「无更新 / 失败」反馈。
+Future<void> checkUpdateManually(BuildContext context, WidgetRef ref) async {
+  final state = ref.read(appStateProvider);
+  Map<String, dynamic>? update;
+  try {
+    update = await state.checkForUpdate(force: true);
+  } catch (_) {
+    if (context.mounted) {
+      showAppToast(
+        context,
+        title: '检查更新失败',
+        message: '无法连接服务器，请稍后重试',
+        icon: Icons.error_outline_rounded,
+        color: const Color(0xFFDC2626),
+      );
+    }
+    return;
+  }
+  if (!context.mounted) return;
+  if (update != null) {
+    await showUpdateDialog(context, update);
+    return;
+  }
+  showAppToast(
+    context,
+    title: '已是最新版本',
+    message: '当前版本 $appVersionName（build $appBuildNumber）',
+    icon: Icons.check_circle_outline_rounded,
+    color: const Color(0xFF16A34A),
+  );
+}
+
+String aboutText() => '''
 站队是一款围绕观点、选择和匿名表达的投票社区 App。
 
 当前版本定位为 MVP 1.0：支持发布投票、参与投票、评论互动、关注收藏、通知中心、举报审核、权限后台、广告与公告等核心闭环。
 
 我们希望它既能保留匿名表达的轻松感，也能通过举报、审核、封禁、禁止互动等机制维持社区秩序。
 
-版本：1.0.0 本地测试版
+版本：$appVersionName（build $appBuildNumber）
 技术栈：Flutter + NestJS + Prisma + PostgreSQL
 ''';
 
@@ -8769,7 +9105,7 @@ Future<void> showFeedbackDialog(BuildContext context, WidgetRef ref) async {
                         ),
                         const SizedBox(height: 6),
                         DropdownButtonFormField<String>(
-                          value: category,
+                          initialValue: category,
                           decoration: const InputDecoration(
                             hintText: '选择反馈类型',
                           ),
@@ -9846,7 +10182,7 @@ class _AdsAdminView extends ConsumerWidget {
                 subtitle: Text(ad.body),
                 trailing: Switch(
                   value: ad.enabled,
-                  onChanged: (value) => state.updateAd(ad, enabled: value),
+                  onChanged: (value) => state.setAdEnabled(ad, value),
                 ),
                 onTap: () => showAdDialog(context, ref, ad: ad),
               ),
@@ -10110,7 +10446,7 @@ Future<void> showUpdateConfigDialog(
           FilledButton(
             onPressed: () async {
               await ref.read(appStateProvider).saveUpdateConfig({
-                'platform': 'android',
+                'platform': appPlatform,
                 'latestVersion': latestVersion.text.trim(),
                 'latestBuild': int.tryParse(latestBuild.text.trim()) ?? 1,
                 'minBuild': int.tryParse(minBuild.text.trim()) ?? 1,
@@ -10123,7 +10459,7 @@ Future<void> showUpdateConfigDialog(
               if (dialogContext.mounted) Navigator.pop(dialogContext);
               final update = await ref
                   .read(appStateProvider)
-                  .checkForUpdate()
+                  .checkForUpdate(force: true)
                   .catchError((_) => null);
               if (context.mounted) {
                 if (update != null) {
@@ -10406,20 +10742,49 @@ Future<void> showAdDialog(
             child: const Text('\u53D6\u6D88'),
           ),
           FilledButton(
-            onPressed: () {
+            onPressed: () async {
               final state = ref.read(appStateProvider);
+              final newTitle = title.text.trim();
+              final newBody = body.text.trim();
+              final newImage = image.text.trim();
+              final existingKey = ad?.key ?? '';
+              final key = existingKey.isNotEmpty
+                  ? existingKey
+                  : 'home_custom_${DateTime.now().millisecondsSinceEpoch}';
+              try {
+                await state.saveAd(
+                  key: key,
+                  title: newTitle,
+                  body: newBody,
+                  enabled: enabled,
+                  imageUrl: newImage,
+                );
+              } catch (_) {
+                if (dialogContext.mounted) {
+                  showAppToast(
+                    dialogContext,
+                    title: '保存失败',
+                    message: '无法写入后台广告配置，请检查权限或网络',
+                    icon: Icons.error_outline_rounded,
+                    color: const Color(0xFFDC2626),
+                  );
+                }
+                return;
+              }
               if (ad == null) {
-                state.addAd(HomeAd(title.text, body.text, image.text, enabled));
+                state.addAd(
+                  HomeAd(newTitle, newBody, newImage, enabled, key: key),
+                );
               } else {
                 state.updateAd(
                   ad,
-                  title: title.text,
-                  body: body.text,
-                  imageUrl: image.text,
+                  title: newTitle,
+                  body: newBody,
+                  imageUrl: newImage,
                   enabled: enabled,
                 );
               }
-              Navigator.pop(dialogContext);
+              if (dialogContext.mounted) Navigator.pop(dialogContext);
             },
             child: const Text('保存'),
           ),
@@ -10478,19 +10843,43 @@ Future<void> showAnnouncementDialog(
             child: const Text('\u53D6\u6D88'),
           ),
           FilledButton(
-            onPressed: () {
-              ref
-                  .read(appStateProvider)
-                  .updateAnnouncement(
-                    announcement,
-                    title: noticeTitle.text,
-                    body: body.text,
-                    enabled: enabled,
-                    showEveryLaunch: marquee
-                        ? announcement.showEveryLaunch
-                        : every,
+            onPressed: () async {
+              final state = ref.read(appStateProvider);
+              final key = identical(announcement, state.startupAnnouncement)
+                  ? 'startup'
+                  : 'marquee';
+              final newTitle = noticeTitle.text.trim();
+              final newBody = body.text.trim();
+              final showEvery =
+                  marquee ? announcement.showEveryLaunch : every;
+              try {
+                await state.saveAnnouncement(
+                  key: key,
+                  title: newTitle,
+                  body: newBody,
+                  enabled: enabled,
+                  showEveryLaunch: showEvery,
+                );
+              } catch (_) {
+                if (dialogContext.mounted) {
+                  showAppToast(
+                    dialogContext,
+                    title: '保存失败',
+                    message: '无法写入后台公告配置，请检查权限或网络',
+                    icon: Icons.error_outline_rounded,
+                    color: const Color(0xFFDC2626),
                   );
-              Navigator.pop(dialogContext);
+                }
+                return;
+              }
+              state.updateAnnouncement(
+                announcement,
+                title: newTitle,
+                body: newBody,
+                enabled: enabled,
+                showEveryLaunch: showEvery,
+              );
+              if (dialogContext.mounted) Navigator.pop(dialogContext);
             },
             child: const Text('保存'),
           ),
@@ -10810,7 +11199,6 @@ class RulesCenterScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final dark = isDarkUi(context);
     return Scaffold(
       backgroundColor: appPageBackground(context),
       appBar: AppBar(

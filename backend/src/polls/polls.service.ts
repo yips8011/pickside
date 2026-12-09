@@ -1,9 +1,11 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { randomBytes } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import type { AuthUser } from '../common/current-user.decorator';
@@ -525,6 +527,15 @@ export class PollsService {
       throw new BadRequestException('Invalid option');
     }
 
+    // 先查重：把重复投票从 500 变成明确的 409。
+    const existingVote = await this.prisma.vote.findUnique({
+      where: { pollId_userId: { pollId, userId } },
+      select: { id: true },
+    });
+    if (existingVote) {
+      throw new ConflictException('You have already voted in this poll');
+    }
+
     return this.prisma.$transaction(async (tx) => {
       const vote = await tx.vote.create({
         data: {
@@ -565,6 +576,15 @@ export class PollsService {
         });
       }
       return vote;
+    }).catch((error: unknown) => {
+      // 并发重复投票仍可能撞唯一约束，统一转成 409。
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        throw new ConflictException('You have already voted in this poll');
+      }
+      throw error;
     });
   }
 
